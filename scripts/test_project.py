@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import project
-from observe import observe, continuity
+from observe import observe, continuity, diagnose
 
 
 class Project(unittest.TestCase):
@@ -39,6 +39,24 @@ class Project(unittest.TestCase):
         self.assertIn('齐全',continuity(wait,event))
         for update in [dict(prompted=True),dict(trigger='wrong'),dict(turn='old'),dict(decided=7),dict(checked=None)]:
             self.assertNotIn('齐全',continuity(wait,dict(event,**update)))
+
+    def test_runtime_change_stops_before_member_access(self):
+        def read(*args):
+            self.assertEqual(args, ('status',))
+            return dict(ok=True,_meta=dict(runtimeId='new'),result=dict(runtime=dict(runtimeId='new')))
+        self.assertTrue(diagnose({'runtime':'old'},read)['运行期变化'])
+
+    def test_name_only_owner_requires_two_roster_checks(self):
+        b=dict(runtime='L',member='M',name='N',session='home')
+        def reader(last):
+            data=iter([dict(runtime=dict(runtimeId='L')),
+                       dict(bots=[dict(id='M',name='N',agent='codex')],unreachable=[]),
+                       dict(bot='N',chats=[dict(id='home',home=True)]),
+                       dict(bots=[dict(id=last,name='N',agent='codex')],unreachable=[])])
+            return lambda *args: dict(ok=True,_meta=dict(runtimeId='L'),result=next(data))
+        self.assertFalse(diagnose(b,reader('M'))['运行期变化'])
+        with self.assertRaises(ValueError):
+            diagnose(b,reader('replacement'))
 
     def test_source(self):
         b=dict(project='P',runtime='L',group='G',request='Q',member='M',session='bot-group-member-S',name='N')

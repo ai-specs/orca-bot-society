@@ -20,20 +20,52 @@ def result(response, runtime):
     return response['result']
 
 
-def observe(binding, read=query):
-    project, runtime, member, name, session = [text(binding,k) for k in ('project','runtime','member','name','session')]
+def roster_check(binding, read):
+    runtime, member, name = (text(binding,k) for k in ('runtime','member','name'))
     roster = result(read('bot','list'), runtime)
     matches = [b for b in roster['bots'] if b['id']==member or b['name'].strip().casefold()==name.casefold()]
-    if roster.get('unreachable') or len(matches)!=1 or (matches[0]['id'], matches[0]['name'], matches[0]['agent']) != (member,name,'codex'):
+    if roster.get('unreachable') != [] or len(matches)!=1 or (matches[0]['id'], matches[0]['name'], matches[0]['agent']) != (member,name,'codex'):
         raise ValueError('实例不唯一或不匹配')
+
+
+def check_binding(binding, read=query):
+    runtime, member, name, session = (text(binding,k) for k in ('runtime','member','name','session'))
+    roster_check(binding, read)
+    response = result(read('bot','chats','--bot',name), runtime)
+    owner = response['bot']
+    if isinstance(owner, str):
+        if owner != name:
+            raise ValueError('会话所属名称不符')
+        # Orca may echo only a name. Confirm the instance again before any read.
+        roster_check(binding, read)
+    elif not isinstance(owner,dict) or owner.get('id')!=member or owner.get('name',name)!=name:
+        raise ValueError('会话所属实例不符')
+    matches = [c for c in response['chats'] if c.get('id')==session]
+    if len(matches)!=1 or matches[0].get('closed'):
+        raise ValueError('会话无法唯一确认或已关闭')
+    return matches[0]
+
+
+def diagnose(binding, read=query):
+    previous = text(binding,'runtime')
+    status = read('status')
+    current = text(status['_meta'],'runtimeId')
+    if result(status,current)['runtime']['runtimeId'] != current:
+        raise ValueError('状态与响应标识不同')
+    report = {'运行期变化':current!=previous,'允许自动改绑':False,'实例和会话':'未核对'}
+    # A changed runtime is not permission to query a new target.
+    if current == previous:
+        check_binding(binding,read)
+        report['实例和会话']='与指定记录相符'
+    return report
+
+
+def observe(binding, read=query):
+    project, runtime, member, name, session = [text(binding,k) for k in ('project','runtime','member','name','session')]
     if not session.startswith('bot-group-member-') or not session.removeprefix('bot-group-member-'):
         raise ValueError('需要已绑定的群成员会话')
-    response = result(read('bot','chats','--bot',name), runtime)
-    if response['bot']['id'] != member:
-        raise ValueError('会话所属实例不符')
-    chats = response['chats']
-    if sum(c.get('id')==session for c in chats)!=1:
-        raise ValueError('会话不属于指定实例或无法唯一确认')
+    if check_binding(binding, read).get('home'):
+        raise ValueError('不能用主聊天代替群成员会话')
     history = result(read('agent','read',session,'--limit','100'), runtime)
     if history.get('orcaSessionId')!=session or type(history.get('limited')) is not bool or not isinstance(history.get('entries'),list):
         raise ValueError('读回来源或范围不明')
@@ -88,8 +120,15 @@ def continuity(wait, event):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('binding', type=Path)
-    p.add_argument('--event',type=Path)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--event',type=Path)
+    mode.add_argument('--diagnose',action='store_true')
     a = p.parse_args()
     def load(f):
         return json.loads(f.read_text(), object_pairs_hook=unique)
-    print(json.dumps(continuity(load(a.binding),load(a.event)) if a.event else observe(load(a.binding)),ensure_ascii=False))
+    binding = load(a.binding)
+    if a.diagnose:
+        report = diagnose(binding)
+        print(json.dumps(report,ensure_ascii=False))
+        raise SystemExit(int(report['运行期变化']))
+    print(json.dumps(continuity(binding,load(a.event)) if a.event else observe(binding),ensure_ascii=False))
