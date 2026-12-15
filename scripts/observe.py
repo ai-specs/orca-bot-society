@@ -1,0 +1,95 @@
+"""Read only the pinned Orca member and session; never emit conversation text."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from evidence import text, unique
+
+
+def query(*args):
+    cli = os.environ['ORCA_CLI_COMMAND']
+    data = subprocess.check_output([cli, *args, '--environment', 'local', '--json'], timeout=25)
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def result(response, runtime):
+    if response.get('ok') is not True or response.get('_meta', {}).get('runtimeId') != runtime:
+        raise ValueError('运行环境不符或命令失败')
+    return response['result']
+
+
+def observe(binding, read=query):
+    project, runtime, member, name, session = [text(binding,k) for k in ('project','runtime','member','name','session')]
+    roster = result(read('bot','list'), runtime)
+    matches = [b for b in roster['bots'] if b['id']==member or b['name'].strip().casefold()==name.casefold()]
+    if roster.get('unreachable') or len(matches)!=1 or (matches[0]['id'], matches[0]['name'], matches[0]['agent']) != (member,name,'codex'):
+        raise ValueError('实例不唯一或不匹配')
+    if not session.startswith('bot-group-member-') or not session.removeprefix('bot-group-member-'):
+        raise ValueError('需要已绑定的群成员会话')
+    response = result(read('bot','chats','--bot',name), runtime)
+    if response['bot']['id'] != member:
+        raise ValueError('会话所属实例不符')
+    chats = response['chats']
+    if sum(c.get('id')==session for c in chats)!=1:
+        raise ValueError('会话不属于指定实例或无法唯一确认')
+    history = result(read('agent','read',session,'--limit','100'), runtime)
+    if history.get('orcaSessionId')!=session or type(history.get('limited')) is not bool or not isinstance(history.get('entries'),list):
+        raise ValueError('读回来源或范围不明')
+    request = text(binding,'request')
+    group = text(binding,'group')
+    if not session.startswith('bot-group-member-') or any('\n' in v for v in (group,name,request)):
+        raise ValueError('不是群成员会话或标识无效')
+    header = f'You are responding in the shared group "{group}" as "{name}".'
+    marker = f'Original human instruction (room message {request}):'
+    turns = []
+    current = None
+    for row in history['entries']:
+        body = row.get('text')
+        if row.get('role')=='user':
+            current = None
+            if not isinstance(body,str) or body.split('\n')[0]!=header:
+                continue
+            op,cl = '<quoted_room_history>','</quoted_room_history>'
+            if op in body or cl in body:
+                if body.count(op)!=1 or body.count(cl)!=1 or body.index(op)>body.index(cl) or 'Original human instruction' in body.split(op)[0]:
+                    continue
+                body = body.split(cl)[1]
+            if [line for line in body.splitlines() if line.startswith('Original human instruction (room message ')] != [marker]:
+                continue
+            current = []
+            turns.append(current)
+        elif current is not None and row.get('role')=='assistant' and row.get('kind')!='tool' and isinstance(body,str) and body.strip() not in ('','NO_REPLY'):
+            current.append(hashlib.sha256(body.encode()).hexdigest())
+    return {'project':project,'request':request,'limited':history['limited'],'candidate_turns':turns,
+            'attempt':None,'delivery':None,'adoption':None}
+
+
+def continuity(wait, event):
+    for k in ('project','runtime','group','request','attempt','member','session','trigger'):
+        if text(wait,k)!=text(event,k):
+            return '关联不符'
+    if not (type(wait.get('from')) is int and type(wait.get('until')) is int and wait['from']<wait['until']):
+        raise ValueError('等待范围无效')
+    stamps = [event.get(k) for k in ('received','started','checked','decided')]
+    if any(type(t) is not int for t in stamps):
+        return '缺少接续依据'
+    if stamps!=sorted(stamps) or stamps[0]<wait['from']:
+        return '时序不符'
+    refs = [text(event,k) for k in ('receipt','turn','observation','decision')]
+    if len(set(refs))!=4 or refs[1]==text(wait,'previous_turn'):
+        return '引用不独立或不是新回合'
+    if event.get('prompted') is not False:
+        return '有提示或介入未查清'
+    return '逾期，需核实原文' if stamps[-1]>wait['until'] else '接续线索齐全，需核实原文'
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('binding', type=Path)
+    p.add_argument('--event',type=Path)
+    a = p.parse_args()
+    def load(f):
+        return json.loads(f.read_text(), object_pairs_hook=unique)
+    print(json.dumps(continuity(load(a.binding),load(a.event)) if a.event else observe(load(a.binding)),ensure_ascii=False))
