@@ -25,6 +25,9 @@ def package(commit, role):
         if not git('ls-tree', commit, '--', path).startswith(b'100644 blob '):
             raise ValueError('缺少普通文件：' + path)
         files[name] = git('show', commit + ':' + path)
+    for name, data in files.items():
+        if not data.decode('utf-8').strip():
+            raise ValueError('发布内容为空：' + name)
     config = json.loads(files['bot.json'])
     if config != {'name': '共事·' + role, 'agent': 'codex'} or not files['SOUL.md'].decode().startswith('# ' + config['name'] + '\n'):
         raise ValueError('定义与角色不一致')

@@ -1,8 +1,37 @@
 """只读比对导出包、独立取得的部署预期和实例正文。不会读取聊天或写入实例。"""
 import argparse
 import json
+import subprocess
+import re
 from pathlib import Path
 import release
+
+
+LEGACY = '1fe6d42678ada476268ea590cf739c1f75429384eb537f6dde743edfc8b1e612'
+
+
+def verified_source(commit, role, directory):
+    if commit != LEGACY:
+        files = release.package(commit, role)
+        release.verify(directory, files)
+        return files
+    # Only audit the known first deployment. Never export a legacy package.
+    if role != '问题伙伴':
+        raise ValueError('首次接入记录只对应问题伙伴')
+    paths = {'SOUL.md': '成员/问题伙伴/SOUL.md', 'bot.json': '成员/问题伙伴/bot.json',
+             'AGENTS.md': 'AGENTS.md', '环境/Orca.md': '环境/Orca.md'}
+    files = {name: release.git('show', f'{commit}:运行/{path}') for name, path in paths.items()}
+    files['版本'] = (commit + '\n').encode()
+    if directory.is_symlink() or not directory.is_dir() or (directory/'环境').is_symlink():
+        raise ValueError('首次接入包位置无效')
+    if {str(p.relative_to(directory)) for p in directory.rglob('*')} != set(files) | {'环境'}:
+        raise ValueError('首次接入包文件集合不符')
+    for name, content in files.items():
+        if read_file(directory/name) != content:
+            raise ValueError('首次接入包不符：' + name)
+    files['VERSION'] = files.pop('版本')
+    files['environment/orca.md'] = files.pop('环境/Orca.md')
+    return files
 
 
 def compare(files, expected, observed):
@@ -12,7 +41,8 @@ def compare(files, expected, observed):
     if not expected.startswith(prefix):
         raise ValueError('部署预期与指定提交的三段正文或分隔不符')
     binding = expected[len(prefix):].split(b'\n', 1)[0]
-    if not binding.strip().endswith(files['VERSION'].strip()):
+    version = files['VERSION'].strip()
+    if not re.fullmatch(rb'\S[^\r\n]*[ \t]+' + re.escape(version), binding):
         raise ValueError('项目入口缺少对应版本')
     status = {'预期正文与发布包': '一致', '实例正文': '未验证', '新会话采用': '未验证'}
     if observed is None:
@@ -41,8 +71,7 @@ def read_file(path):
 
 
 def inspect(commit, role, package_dir, expected_path, observed_path=None):
-    files = release.package(commit, role)
-    release.verify(package_dir, files)
+    files = verified_source(commit, role, package_dir)
     expected = read_file(expected_path)
     observed = None
     if observed_path is not None:
@@ -62,7 +91,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     try:
         result = inspect(args.commit, args.role, args.package_dir, args.expected, args.observed)
-    except (ValueError, OSError, release.subprocess.CalledProcessError) as exc:
+        result.update({'核对提交': args.commit, '角色': args.role, '实例身份': '未验证'})
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit({'一致': 0, '不一致': 1, '未验证': 2}[result['实例正文']])

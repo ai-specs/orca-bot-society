@@ -101,6 +101,11 @@ class Release(unittest.TestCase):
             app.verify(self.dest, self.files)
         self.assertFalse((self.dest/'SOUL.md').exists())
 
+    def test_blank_environment(self):
+        (self.work/'runtime/environment/orca.md').write_text('   ')
+        with self.assertRaises(ValueError):
+            app.package(self.commit(), '问题伙伴')
+
     def test_drift(self):
         soul = self.dest/'SOUL.md'
         soul.chmod(0o600)
