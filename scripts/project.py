@@ -87,6 +87,11 @@ def save(path,old,new):
     if content(path)!=old:
         raise ValueError('写前状态变化，保留待核对文件')
     os.replace(tmp,path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
     if content(path)!=new:
         raise ValueError('读回不符')
 
@@ -98,6 +103,14 @@ def operation(folder,member,action,v):
     key=token(v['attempt'])
     target=text(v,'target')
     if action=='prepare':
+        # The last successful transition can outlive a lost client receipt.
+        # A fresh attempt id alone must not replay the same intended effect.
+        if text(v,'expected') == text(v,'before'):
+            raise ValueError('目标已是预期状态，无需再次提交')
+        if any(r['target']==target and r['state']=='applied' and
+               r['before']==v['before'] and r['expected']==v['expected']
+               for r in rows.values()):
+            raise ValueError('已有相同生效变化，需提供新一代的写前状态依据')
         if key in rows or any(r['target']==target and r['state']=='unknown' for r in rows.values()):
             raise ValueError('重复尝试或存在未决操作')
         rows[key]=dict(member=member,target=target,before=text(v,'before'),expected=text(v,'expected'),state='unknown')

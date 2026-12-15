@@ -79,23 +79,40 @@ def observe(binding, read=query):
     current = None
     for row in history['entries']:
         body = row.get('text')
-        if row.get('role')=='user':
+        if row.get('role') == 'user':
             current = None
-            if not isinstance(body,str) or body.split('\n')[0]!=header:
+            if not isinstance(body, str) or body.split('\n', 1)[0] != header:
                 continue
-            op,cl = '<quoted_room_history>','</quoted_room_history>'
-            if op in body or cl in body:
-                if body.count(op)!=1 or body.count(cl)!=1 or body.index(op)>body.index(cl) or 'Original human instruction' in body.split(op)[0]:
+            # Only a standalone, balanced history block before the instruction
+            # may contain old request markers. Never splice a marker across tags.
+            opening, closing = '<quoted_room_history>', '</quoted_room_history>'
+            if opening in body or closing in body:
+                if body.count(opening) != 1 or body.count(closing) != 1:
                     continue
-                body = body.split(cl)[1]
-            if [line for line in body.splitlines() if line.startswith('Original human instruction (room message ')] != [marker]:
+                prefix, _, rest = body.partition(opening)
+                quoted, end, tail = rest.partition(closing)
+                if (not end or not prefix.endswith('\n') or not quoted.startswith('\n')
+                        or not quoted.endswith('\n') or not tail.startswith('\n')
+                        or 'Original human instruction' in prefix):
+                    continue
+                body = tail
+            markers = [line for line in body.splitlines()
+                       if line.lstrip().startswith('Original human instruction (room message ')]
+            if markers != [marker]:
                 continue
             current = []
             turns.append(current)
-        elif current is not None and row.get('role')=='assistant' and row.get('kind')!='tool' and isinstance(body,str) and body.strip() not in ('','NO_REPLY'):
+        elif (current is not None and row.get('role') == 'assistant'
+              and row.get('kind') in (None, 'message') and isinstance(body, str)
+              and body.strip() not in ('', 'NO_REPLY')):
             current.append(hashlib.sha256(body.encode()).hexdigest())
+    # Recheck the binding after reading: never release a result across a change.
+    if check_binding(binding, read).get('home'):
+        raise ValueError('读回后会话归属变化')
     return {'project':project,'request':request,'limited':history['limited'],'candidate_turns':turns,
-            'attempt':None,'delivery':None,'adoption':None}
+            'attempt':None,'delivery':None,'adoption':None,
+            'input_observed':bool(turns), 'reply_observed':any(turns),
+            'absence_proven':False}
 
 
 def continuity(wait, event):
