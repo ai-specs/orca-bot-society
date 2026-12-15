@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """检查仓库内的相对链接与锚点。
 
-用法：python3 检查链接.py
+用法：python3 check_links.py
 断链时逐条列出，并以退出码 1 结束，便于在提交前核对。
 """
 

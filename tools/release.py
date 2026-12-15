@@ -7,7 +7,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = ('问题伙伴', '交付架构师', '实践探索者')
+ROLES = {'问题伙伴': 'problem-partner', '交付架构师': 'delivery-architect', '实践探索者': 'explorer'}
 
 
 def git(*args):
@@ -20,15 +20,15 @@ def package(commit, role):
     if git('rev-parse', '--verify', commit + '^{commit}').decode().strip() != commit:
         raise ValueError('不是完整提交标识')
     files = {}
-    for name in ('AGENTS.md', '环境/Orca.md', 'SOUL.md', 'bot.json'):
-        path = '运行/' + (f'成员/{role}/' if name in ('SOUL.md', 'bot.json') else '') + name
+    for name in ('AGENTS.md', 'environment/orca.md', 'SOUL.md', 'bot.json'):
+        path = 'runtime/' + (f'members/{ROLES[role]}/' if name in ('SOUL.md', 'bot.json') else '') + name
         if not git('ls-tree', commit, '--', path).startswith(b'100644 blob '):
             raise ValueError('缺少普通文件：' + path)
         files[name] = git('show', commit + ':' + path)
     config = json.loads(files['bot.json'])
     if config != {'name': '共事·' + role, 'agent': 'codex'} or not files['SOUL.md'].decode().startswith('# ' + config['name'] + '\n'):
         raise ValueError('定义与角色不一致')
-    files['版本'] = (commit + '\n').encode()
+    files['VERSION'] = (commit + '\n').encode()
     return files
 
 
@@ -37,14 +37,14 @@ def changes(before, after, role):
     old = package(before, role)
     new = package(after, role)
     return sorted(name for name in old.keys() | new.keys()
-                  if name != '版本' and old.get(name) != new.get(name))
+                  if name != 'VERSION' and old.get(name) != new.get(name))
 
 
 def verify(dest, files):
-    expected = set(files) | {'环境'}
+    expected = set(files) | {'environment'}
     if dest.is_symlink() or not dest.is_dir():
         raise ValueError('版本目录无效')
-    for folder in (dest, dest/'环境'):
+    for folder in (dest, dest/'environment'):
         if folder.is_symlink() or not folder.is_dir() or folder.stat().st_mode & 0o222:
             raise ValueError('目录并非只读或是链接')
     if {str(p.relative_to(dest)) for p in dest.rglob('*')} != expected:
@@ -57,13 +57,13 @@ def verify(dest, files):
 
 def export(dest, files):
     dest.mkdir(mode=0o700)
-    (dest/'环境').mkdir(mode=0o700)
+    (dest/'environment').mkdir(mode=0o700)
     for name, data in files.items():
         path = dest/name
         with path.open('xb') as stream:
             stream.write(data)
         path.chmod(0o400)
-    (dest/'环境').chmod(0o500)
+    (dest/'environment').chmod(0o500)
     dest.chmod(0o500)
     verify(dest, files)
 
