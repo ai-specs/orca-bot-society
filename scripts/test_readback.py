@@ -51,3 +51,24 @@ class Readback(unittest.TestCase):
         self.observed.write_bytes(b'')
         with self.assertRaises(ValueError):
             self.check(self.observed)
+
+
+
+    def test_binding(self):
+        import json
+        home = (self.expected.parent/'instance').resolve()
+        home.mkdir()
+        b=dict(name='共事·问题伙伴',member='m',runtime='r')
+        obj=dict(id='m',name=b['name'],agent='codex')
+        (home/'bot.json').write_text(json.dumps(obj))
+        soul=home/'SOUL.md'
+        soul.write_bytes(self.data)
+        def read(*args):
+            return dict(ok=True,_meta=dict(runtimeId='r'),result=dict(bots=[obj],unreachable=[]))
+        def check():
+            return readback.bound_readback(home,b,self.expected,self.bundle,self.commit,self.role,read)
+        self.assertEqual(check()['实例正文'],'一致')
+        soul.write_bytes(self.data.rstrip(b'\n'))
+        self.assertTrue(check()['末尾换行差异'])
+        (home/'bot.json').write_text(json.dumps(dict(obj,id='other')))
+        with self.assertRaises(ValueError):check()

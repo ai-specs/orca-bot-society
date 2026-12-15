@@ -81,6 +81,31 @@ def inspect(commit, role, package_dir, expected_path, observed_path=None):
     return compare(files, expected, observed)
 
 
+def bound_readback(home, binding, expected_path, package_dir, commit, role, read=None):
+    """Read an independently selected instance, never locate one by name alone."""
+    import observe
+    read = read or observe.query
+    if not home.is_absolute() or home.resolve(strict=True) != home or not home.is_dir():
+        raise ValueError('实例目录必须是独立核实的绝对真实路径')
+    if binding['name'] != '共事·'+role:
+        raise ValueError('角色不匹配')
+    observe.roster_check(binding, read)
+    mirror = home/'bot.json'
+    before = read_file(mirror)
+    identity = json.loads(before, object_pairs_hook=observe.unique)
+    if (identity.get('id'), identity.get('name'), identity.get('agent')) != (binding['member'],binding['name'],'codex'):
+        raise ValueError('实例身份与独立绑定不一致')
+    soul = home/'SOUL.md'
+    body = read_file(soul)
+    result = inspect(commit,role,package_dir,expected_path,soul)
+    observe.roster_check(binding, read)
+    if read_file(mirror)!=before or read_file(soul)!=body:
+        raise ValueError('读回期间实例发生变化')
+    result['实例身份']='前后两次名单与本机镜像相符'
+    result['末尾换行差异'] = (body != read_file(expected_path) and body.rstrip(b'\n') == read_file(expected_path).rstrip(b'\n'))
+    return result
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('commit')
@@ -88,10 +113,20 @@ if __name__ == '__main__':
     parser.add_argument('package_dir', type=Path)
     parser.add_argument('expected', type=Path)
     parser.add_argument('--observed', type=Path)
+    parser.add_argument('--home', type=Path)
+    parser.add_argument('--binding', type=Path)
     args = parser.parse_args()
     try:
-        result = inspect(args.commit, args.role, args.package_dir, args.expected, args.observed)
-        result.update({'核对提交': args.commit, '角色': args.role, '实例身份': '未验证'})
+        if args.home or args.binding:
+            if not args.home or not args.binding or args.observed:
+                parser.error('--home 与 --binding 须同时提供且不能与 --observed 混用')
+            import observe
+            binding = json.loads(read_file(args.binding), object_pairs_hook=observe.unique)
+            result = bound_readback(args.home, binding, args.expected, args.package_dir, args.commit, args.role)
+        else:
+            result = inspect(args.commit, args.role, args.package_dir, args.expected, args.observed)
+            result['实例身份']='未验证'
+        result.update({'核对提交': args.commit, '角色': args.role})
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False))
