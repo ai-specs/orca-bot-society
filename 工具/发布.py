@@ -32,6 +32,14 @@ def package(commit, role):
     return files
 
 
+def changes(before, after, role):
+    """仅比较成员实际取得的源文件，不把提交变化解释为部署指令。"""
+    old = package(before, role)
+    new = package(after, role)
+    return sorted(name for name in old.keys() | new.keys()
+                  if name != '版本' and old.get(name) != new.get(name))
+
+
 def verify(dest, files):
     expected = set(files) | {'环境'}
     if dest.is_symlink() or not dest.is_dir():
@@ -62,11 +70,17 @@ def export(dest, files):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('动作', choices=['导出', '核对'])
+    parser.add_argument('动作', choices=['导出', '核对', '比较'])
     parser.add_argument('提交')
     parser.add_argument('角色', choices=ROLES)
-    parser.add_argument('目录', type=Path)
+    parser.add_argument('目标', help='导出或核对的目录；比较时为另一完整提交')
     args = parser.parse_args()
     os.umask(0o077)
-    (export if args.动作 == '导出' else verify)(args.目录, package(args.提交, args.角色))
-    print(args.动作, args.角色, args.提交, '通过')
+    if args.动作 == '比较':
+        result = changes(args.提交, args.目标, args.角色)
+        print(json.dumps({'角色': args.角色, '原提交': args.提交, '目标提交': args.目标,
+                          '包内源文件变化': result}, ensure_ascii=False))
+    else:
+        action = export if args.动作 == '导出' else verify
+        action(Path(args.目标), package(args.提交, args.角色))
+        print(args.动作, args.角色, args.提交, '通过')

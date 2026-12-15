@@ -48,6 +48,59 @@ class Release(unittest.TestCase):
         app.verify(self.work/'恢复', self.files)
         app.verify(self.dest, self.files)
 
+    def test_maintenance_is_not_a_runtime_update(self):
+        (self.work/'说明.md').write_text('仅维护者阅读')
+        app.git('add', '说明.md')
+        b = self.commit()
+        self.assertNotEqual(self.a, b)
+        for role in app.ROLES:
+            self.assertEqual(app.changes(self.a, b, role), [])
+        # 内容相同也不把甲伪装成乙。
+        with self.assertRaises(ValueError):
+            app.verify(self.dest, app.package(b, '问题伙伴'))
+
+    def test_shared_environment_changes_without_role_edit(self):
+        env = self.work/'运行/环境/Orca.md'
+        original = env.read_bytes()
+        env.write_text('修正摘要的观察范围')
+        b = self.commit()
+        for role in app.ROLES:
+            self.assertEqual(app.changes(self.a, b, role), ['环境/Orca.md'])
+        env.write_bytes(original)
+        restored = self.commit()
+        self.assertNotEqual(self.a, restored)
+        self.assertEqual(app.changes(self.a, restored, '问题伙伴'), [])
+        self.assertEqual(app.changes(b, restored, '问题伙伴'), ['环境/Orca.md'])
+
+    def test_role_scope_and_shared_entry(self):
+        with (self.work/'运行/成员/交付架构师/SOUL.md').open('a') as f:
+            f.write('仅此角色变化')
+        (self.work/'运行/AGENTS.md').write_text('共同入口变化')
+        b = self.commit()
+        self.assertEqual(app.changes(self.a, b, '问题伙伴'), ['AGENTS.md'])
+        self.assertEqual(app.changes(self.a, b, '交付架构师'), ['AGENTS.md', 'SOUL.md'])
+
+    def test_invalid_release_is_not_unchanged(self):
+        (self.work/'运行/成员/问题伙伴/bot.json').write_text('{}')
+        b = self.commit()
+        with self.assertRaises(ValueError):
+            app.changes(self.a, b, '问题伙伴')
+
+    def test_missing_and_extra_files(self):
+        self.dest.chmod(0o700)
+        extra = self.dest/'观察答案'
+        extra.write_text('不得进入成员包')
+        self.dest.chmod(0o500)
+        with self.assertRaises(ValueError):
+            app.verify(self.dest, self.files)
+        self.dest.chmod(0o700)
+        extra.unlink()
+        (self.dest/'SOUL.md').unlink()
+        self.dest.chmod(0o500)
+        with self.assertRaises(ValueError):
+            app.verify(self.dest, self.files)
+        self.assertFalse((self.dest/'SOUL.md').exists())
+
     def test_drift(self):
         soul = self.dest/'SOUL.md'
         soul.chmod(0o600)
