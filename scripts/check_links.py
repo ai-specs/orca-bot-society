@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """检查仓库内的相对链接与锚点。
 
-用法：python3 check_links.py
+用法：python3 scripts/check_links.py
 断链时逐条列出，并以退出码 1 结束，便于在提交前核对。
 """
 
@@ -29,7 +29,7 @@ def anchors(text):
 
 
 def main():
-    root = pathlib.Path(__file__).resolve().parent
+    root = pathlib.Path(__file__).resolve().parents[1]
     files = [p for p in root.rglob("*.md") if ".git" not in p.parts]
     targets = {p.resolve(): anchors(p.read_text()) for p in files}
 
