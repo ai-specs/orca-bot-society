@@ -1,8 +1,10 @@
-"""Read only the pinned Orca member and session; never emit conversation text."""
+"""Read only the pinned Orca member and session; no conversation text by default."""
 import argparse
 import hashlib
 import json
 import os
+import re
+from datetime import datetime, timezone
 import subprocess
 from pathlib import Path
 from evidence import text, unique
@@ -60,59 +62,149 @@ def diagnose(binding, read=query):
     return report
 
 
-def observe(binding, read=query):
-    project, runtime, member, name, session = [text(binding,k) for k in ('project','runtime','member','name','session')]
-    if not session.startswith('bot-group-member-') or not session.removeprefix('bot-group-member-'):
-        raise ValueError('需要已绑定的群成员会话')
-    if check_binding(binding, read).get('home'):
-        raise ValueError('不能用主聊天代替群成员会话')
-    history = result(read('agent','read',session,'--limit','100'), runtime)
-    if history.get('orcaSessionId')!=session or type(history.get('limited')) is not bool or not isinstance(history.get('entries'),list):
-        raise ValueError('读回来源或范围不明')
-    request = text(binding,'request')
-    group = text(binding,'group')
-    if not session.startswith('bot-group-member-') or any('\n' in v for v in (group,name,request)):
-        raise ValueError('不是群成员会话或标识无效')
+def parse_input(body, group, name):
+    """Return (request, original text), never an instruction from quoted history."""
+    if not isinstance(body, str):
+        return None
     header = f'You are responding in the shared group "{group}" as "{name}".'
-    marker = f'Original human instruction (room message {request}):'
-    turns = []
+    first, _, tail = body.partition('\n')
+    # Orca also puts its room protocol on the same line as the identity.
+    if first != header and not first.startswith(header + ' Your Home transcript is separate.'):
+        return None
+    opening, closing = '<quoted_room_history>', '</quoted_room_history>'
+    if opening in body or closing in body:
+        if body.count(opening) != 1 or body.count(closing) != 1:
+            return None
+        prefix, _, rest = body.partition(opening)
+        quoted, end, tail = rest.partition(closing)
+        if (not end or not prefix.endswith('\n') or not quoted.startswith('\n')
+                or not quoted.endswith('\n') or not tail.startswith('\n')
+                or 'Original human instruction' in prefix):
+            return None
+    marker = 'Original human instruction (room message '
+    if marker in first or tail.count(marker) != 1:
+        return None
+    match = re.search(r'^Original human instruction \(room message ([^\s()]+)\):(?:\n|\Z)', tail, re.M)
+    if match:
+        return match[1], tail[match.end():]
+
+
+def member_history(binding, read, *, strict=False):
+    runtime, group, name, session = (text(binding, k) for k in ('runtime','group','name','session'))
+    if not re.fullmatch(r'bot-group-member-\S+', session) or any(
+            ch in v for v in (group, name) for ch in '\r\n"'):
+        raise ValueError('需要明确的群及成员会话')
+
+    def check():
+        chat = check_binding(binding, read)
+        if strict and ('title' not in chat or 'home' not in chat):
+            raise ValueError('无法确认群会话属性')
+        if chat.get('home', False) is not False or chat.get('title', group) != group:
+            raise ValueError('不是指定群的成员会话')
+
+    check()
+    history = result(read('agent','read',session,'--limit','100'), runtime)
+    if (history.get('orcaSessionId') != session or type(history.get('limited')) is not bool
+            or not isinstance(history.get('entries'), list)):
+        raise ValueError('读回来源或范围不明')
+    check()
+    return history
+
+
+def turns(history, group, name):
+    found, skipped = [], 0
     current = None
-    for row in history['entries']:
+    for pos, row in enumerate(history['entries'], 1):
+        if not isinstance(row, dict) or not isinstance(row.get('role'), str):
+            current = None
+            skipped += 1
+            continue
         body = row.get('text')
         if row.get('role') == 'user':
             current = None
-            if not isinstance(body, str) or body.split('\n', 1)[0] != header:
+            parsed = parse_input(body, group, name) if row.get('kind') in (None, 'message') else None
+            if parsed is None:
+                skipped += 1
                 continue
-            # Only a standalone, balanced history block before the instruction
-            # may contain old request markers. Never splice a marker across tags.
-            opening, closing = '<quoted_room_history>', '</quoted_room_history>'
-            if opening in body or closing in body:
-                if body.count(opening) != 1 or body.count(closing) != 1:
-                    continue
-                prefix, _, rest = body.partition(opening)
-                quoted, end, tail = rest.partition(closing)
-                if (not end or not prefix.endswith('\n') or not quoted.startswith('\n')
-                        or not quoted.endswith('\n') or not tail.startswith('\n')
-                        or 'Original human instruction' in prefix):
-                    continue
-                body = tail
-            markers = [line for line in body.splitlines()
-                       if line.lstrip().startswith('Original human instruction (room message ')]
-            if markers != [marker]:
-                continue
-            current = []
-            turns.append(current)
-        elif (current is not None and row.get('role') == 'assistant'
-              and row.get('kind') in (None, 'message') and isinstance(body, str)
-              and body.strip() not in ('', 'NO_REPLY')):
-            current.append(hashlib.sha256(body.encode()).hexdigest())
-    # Recheck the binding after reading: never release a result across a change.
-    if check_binding(binding, read).get('home'):
-        raise ValueError('读回后会话归属变化')
-    return {'project':project,'request':request,'limited':history['limited'],'candidate_turns':turns,
+            request, original = parsed
+            current = dict(request=request, original=original, position=pos, replies=[], other_events=0)
+            found.append(current)
+        elif current is not None:
+            if (row.get('role') == 'assistant' and row.get('kind') in (None, 'message')
+                    and isinstance(body, str) and body.strip() not in ('', 'NO_REPLY')):
+                current['replies'].append(body)
+            else:
+                current['other_events'] += 1
+    return found, skipped
+
+
+def digest(body):
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def observe(binding, read=query):
+    project, request, group, name = (text(binding, k) for k in ('project','request','group','name'))
+    history = member_history(binding, read)
+    found, _ = turns(history, group, name)
+    candidates = [[digest(body) for body in turn['replies']]
+                  for turn in found if turn['request'] == request]
+    return {'project':project,'request':request,'limited':history['limited'],'candidate_turns':candidates,
             'attempt':None,'delivery':None,'adoption':None,
-            'input_observed':bool(turns), 'reply_observed':any(turns),
+            'input_observed':bool(candidates), 'reply_observed':any(candidates),
             'absence_proven':False}
+
+
+def review(binding, selector, read=query, *, messages=False):
+    """One on-demand read per bound member. No dispatch, retries or persistence."""
+    project, runtime, group = (text(binding, k) for k in ('project', 'runtime', 'group'))
+    members = binding.get('members')
+    if (not isinstance(members, list) or not members or any(
+            len({text(m, key) for m in members}) != len(members) for key in ('member','name','session'))):
+        raise ValueError('成员、实例和会话须分别唯一')
+    if not isinstance(selector, dict) or set(selector) not in ({'request'}, {'contains'}):
+        raise ValueError('仅指定一项：request 或 contains')
+    key, = selector
+    value = text(selector, key)
+    status = read('status')
+    if result(status, runtime)['runtime']['runtimeId'] != runtime:
+        raise ValueError('运行期已变化，需重新核对绑定')
+    observed, matches = {}, set()
+    for m in members:
+        name = m['name']
+        history = member_history(dict(m, runtime=runtime, group=group), read, strict=True)
+        found, skipped = turns(history, group, name)
+        observed[name] = dict(limited=history['limited'], entries=len(history['entries']),
+                              unrecognized_inputs=skipped, turns=found,
+                              observed_at=datetime.now(timezone.utc).isoformat())
+        for t in found:
+            if ((key == 'request' and value == t['request']) or
+                    (key == 'contains' and value in t['original'])):
+                matches.add(t['request'])
+    report = dict(project=project, group=group, source='orca agent read', members=observed,
+                  candidates=len(matches), delivery=None, absence_proven=False)
+    # Don't expose text or other request IDs on a miss or ambiguous lookup.
+    selected = next(iter(matches)) if len(matches) == 1 else None
+    originals = {t['original'] for item in observed.values() for t in item['turns']
+                 if t['request'] == selected}
+    if selected and (len(originals) != 1 or not next(iter(originals)).strip()):
+        raise ValueError('同一请求的原文有冲突或缺失')
+    if selected:
+        report['request'] = selected
+        original, = originals
+        report['original_sha256'] = digest(original)
+        if messages:
+            report['original'] = original
+    for item in observed.values():
+        subset = []
+        for t in item['turns']:
+            if t['request'] == selected:
+                item_ref = dict(position=t['position'], other_events=t['other_events'],
+                                reply_sha256=[digest(body) for body in t['replies']])
+                if messages:
+                    item_ref['replies'] = t['replies']
+                subset.append(item_ref)
+        item['turns'] = subset
+    return report
 
 
 def continuity(wait, event):
@@ -140,9 +232,20 @@ if __name__ == '__main__':
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--event',type=Path)
     mode.add_argument('--diagnose',action='store_true')
+    mode.add_argument('--review', type=Path, help='受邀复查一项群内委托，提供私有选择文件')
+    p.add_argument('--messages', action='store_true', help='仅在获准查看原文时使用')
     a = p.parse_args()
+    if a.messages and not a.review:
+        p.error('--messages 只适用于 --review')
     def load(f):
         return json.loads(f.read_text(), object_pairs_hook=unique)
+    if a.review:
+        try:
+            report = review(load(a.binding), load(a.review), messages=a.messages)
+        except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            p.error(str(exc) if type(exc) is ValueError else '复查失败，请核对绑定、选择文件和 Orca 响应')
+        print(json.dumps(report, ensure_ascii=False))
+        raise SystemExit(0 if report['candidates'] == 1 else 1)
     binding = load(a.binding)
     if a.diagnose:
         report = diagnose(binding)
